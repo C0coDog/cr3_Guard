@@ -19,8 +19,16 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
-    <Inf Include="cr3_Guard.inf">
-      <Filter>Driver Files</Filter>
-    </Inf>
+    <ClCompile Include="driver.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="cr3_guard.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="definitions.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>
