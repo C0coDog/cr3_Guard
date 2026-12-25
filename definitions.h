@@ -7,6 +7,7 @@
 
 #define VECTOR_GP 13
 #define MAX_NTOS_EXEC_SEC_NUM 16
+#define TARGET_PROCESS_NAME L"\\notepad.exe"
 
 #pragma pack(push, 1)
 

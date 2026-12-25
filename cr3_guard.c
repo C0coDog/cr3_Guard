@@ -16,7 +16,46 @@ static EXEC_RANGE g_ntosExecSecRanges[MAX_NTOS_EXEC_SEC_NUM];
 
 static BOOLEAN g_idtHooked = FALSE;
 
+static BOOLEAN g_processCbInstalled = FALSE;
+
 extern void GpHandlerAsm(void); // gp_handler.asm function.
+
+static BOOLEAN IsProcessNameMatchByFullPath(PCUNICODE_STRING fullPath, const PCWSTR procNameStr)
+{
+    if (fullPath == NULL || fullPath->Buffer == NULL || fullPath->Length == 0) {
+        return FALSE;
+    }
+
+    UNICODE_STRING procName;
+    RtlInitUnicodeString(&procName, procNameStr);
+    if (fullPath->Length < procName.Length) {
+        return FALSE;
+    }
+
+    // Get process image name part from full path.
+    UNICODE_STRING tail;
+    tail.Length = procName.Length;
+    tail.MaximumLength = procName.Length;
+    tail.Buffer = (PWCH)((PUCHAR)fullPath->Buffer + (fullPath->Length - procName.Length));
+
+    return RtlEqualUnicodeString(&tail, &procName, TRUE); // Case insensitive!
+}
+
+static void ProcessNotifyCallback(PEPROCESS eproc, HANDLE procId, PPS_CREATE_NOTIFY_INFO createInfo)
+{
+    UNREFERENCED_PARAMETER(procId);
+
+    if (createInfo == NULL) {
+        return;
+    }
+
+    // PsGetProcessImageFileName will truncate at 14 characters
+    if (!IsProcessNameMatchByFullPath(createInfo->ImageFileName, TARGET_PROCESS_NAME)) {
+        return;
+    }
+
+    DbgPrintEx(0, 0, "[cr3Guard]: Target process EPROCESS: 0x%p, CR3: 0x%llx.\n", eproc, *(ULONG64*)((PUCHAR)eproc + 0x28));
+}
 
 BOOLEAN HookedGpHandler(PGP_TRAP_FRAME frame)
 {
@@ -26,7 +65,7 @@ BOOLEAN HookedGpHandler(PGP_TRAP_FRAME frame)
 
 // Use lock cmpxchg16b replace 16byte IDT descriptor at once.
 // Regular memcpy maybe would write twice 8byte.
-static void AtomicWriteIdtEntry(IDT_ENTRY_64* target, const IDT_ENTRY_64* newEntry)
+static void AtomicWriteIdtEntry(IDT_ENTRY_64* target, IDT_ENTRY_64* newEntry)
 {
     __int64 comparand[2];
     const __int64* newWords = (const __int64*)newEntry;
@@ -271,6 +310,11 @@ static NTSTATUS InitCpuCr3Mask(void)
 
 VOID UninitCr3Guard(void)
 {
+    if (g_processCbInstalled == TRUE) {
+        PsSetCreateProcessNotifyRoutineEx(ProcessNotifyCallback, TRUE);
+        g_processCbInstalled = FALSE;
+    }
+
     if (g_idtHooked) {
         KeIpiGenericCall(IpiUninstallIdtHook, 0);
         g_idtHooked = FALSE;
@@ -308,6 +352,16 @@ NTSTATUS InitCr3Guard(void)
 
     KeIpiGenericCall(IpiInstallIdtHook, 0);
     g_idtHooked = TRUE;
-    DbgPrintEx(0, 0, "%p\n", &GpHandlerAsm);
+
+    status = PsSetCreateProcessNotifyRoutineEx(ProcessNotifyCallback, FALSE);
+    if (!NT_SUCCESS(status)) {
+        DbgPrintEx(0, 0, "[cr3Guard]: PsSetCreateProcessNotifyRoutine failed, Error: 0x%x.\n", status);
+        UninitCr3Guard();
+        return status;
+    }
+    g_processCbInstalled = TRUE;
+
+    DbgPrintEx(0, 0, "[cr3Guard]: Ready.\n");
+
     return STATUS_SUCCESS;
 }
