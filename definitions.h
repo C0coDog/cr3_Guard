@@ -5,7 +5,7 @@
 
 #define POOL_TAG_CR3 'cr3G'
 
-#define VECTOR_GP 13 // no changed.
+#define VECTOR_GP 13
 #define MAX_NTOS_EXEC_SEC_NUM 16
 
 #pragma pack(push, 1)
@@ -43,10 +43,37 @@ typedef struct _EXEC_RANGE {
     UINT64 End;
 } EXEC_RANGE;
 
+typedef struct _GP_TRAP_FRAME {
+    // From gp_handler.asm manually pushed
+    UINT64 AlignmentPadding; // +0x00
+    UINT64 Rax;              // +0x08
+    UINT64 Rcx;              // +0x10
+    UINT64 Rdx;              // +0x18
+    UINT64 Rbx;              // +0x20
+    UINT64 Rbp;              // +0x28
+    UINT64 Rsi;              // +0x30
+    UINT64 Rdi;              // +0x38
+    UINT64 R8;               // +0x40
+    UINT64 R9;               // +0x48
+    UINT64 R10;              // +0x50
+    UINT64 R11;              // +0x58
+    UINT64 R12;              // +0x60
+    UINT64 R13;              // +0x68
+    UINT64 R14;              // +0x70
+    UINT64 R15;              // +0x78
+    // CPU #GP exception auto push
+    UINT64 ErrorCode;        // +0x80
+    UINT64 Rip;              // +0x88
+    UINT64 Cs;               // +0x90
+    UINT64 Rflags;           // +0x98
+    UINT64 Rsp;              // +0xA0
+    UINT64 Ss;               // +0xA8
+} GP_TRAP_FRAME, * PGP_TRAP_FRAME;
+
 NTSYSAPI PVOID NTAPI RtlPcToFileHeader(
     _In_  PVOID  PcValue,
     _Out_ PVOID* BaseOfImage
 );
 
-NTSTATUS InitCr3Guard();
-VOID UninitCr3Guard();
+NTSTATUS InitCr3Guard(void);
+VOID UninitCr3Guard(void);

@@ -1,7 +1,7 @@
 #include "definitions.h"
 
 ULONG64 g_orgGpHandler = 0;
-volatile LONG64 g_gpInFlightCoresNum = 0; // Current gp_handler.asm flighting CPU cores number.
+volatile LONG64 g_gpInFlightCoresNum = 0; // Current gp_handler.asm flight CPU cores number.
 
 static UCHAR g_maxPhyAddr = 0;
 static ULONG64 g_reservedCr3Bit = 0;
@@ -13,6 +13,66 @@ static PCORE_IDT g_coresIdt = NULL;
 
 static ULONG g_ntosExecSecNum = 0;
 static EXEC_RANGE g_ntosExecSecRanges[MAX_NTOS_EXEC_SEC_NUM];
+
+static BOOLEAN g_idtHooked = FALSE;
+
+extern void GpHandlerAsm(void); // gp_handler.asm function.
+
+BOOLEAN HookedGpHandler(PGP_TRAP_FRAME frame)
+{
+    UNREFERENCED_PARAMETER(frame);
+    return FALSE;
+}
+
+// Use lock cmpxchg16b replace 16byte IDT descriptor at once.
+// Regular memcpy maybe would write twice 8byte.
+static void AtomicWriteIdtEntry(IDT_ENTRY_64* target, const IDT_ENTRY_64* newEntry)
+{
+    __int64 comparand[2];
+    const __int64* newWords = (const __int64*)newEntry;
+    volatile __int64* dst = (volatile __int64*)target;
+
+    comparand[0] = dst[0];
+    comparand[1] = dst[1];
+
+    while (!_InterlockedCompareExchange128(dst, newWords[1], newWords[0], comparand)) {
+        _mm_pause();
+    }
+}
+
+// Manually split virtual address.
+static VOID SetIdtEntryAddress(IDT_ENTRY_64* entry, ULONG64 handlerAddr)
+{
+    entry->OffsetLow = (USHORT)(handlerAddr & 0xFFFF);
+    entry->OffsetMiddle = (USHORT)((handlerAddr >> 16) & 0xFFFF);
+    entry->OffsetHigh = (ULONG)((handlerAddr >> 32) & 0xFFFFFFFF);
+}
+
+static ULONG_PTR IpiUninstallIdtHook(ULONG_PTR ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    
+    ULONG cpuIdx = KeGetCurrentProcessorNumberEx(NULL);
+    if (cpuIdx < g_cpuCoresNum && g_coresIdt[cpuIdx].Prepared) {
+        AtomicWriteIdtEntry(g_coresIdt[cpuIdx].WritableEntry, &g_coresIdt[cpuIdx].OriginalEntry);
+    }
+    return 0;
+}
+
+// IPI All cores broadcast callback, At same time in IPI_LEVEL atomic install GP hook.
+static ULONG_PTR IpiInstallIdtHook(ULONG_PTR ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+
+    // Get current core number.
+    ULONG cpuIdx = KeGetCurrentProcessorNumberEx(NULL);
+    if (cpuIdx < g_cpuCoresNum && g_coresIdt[cpuIdx].Prepared) {
+        IDT_ENTRY_64 newEntry = g_coresIdt[cpuIdx].OriginalEntry;
+        SetIdtEntryAddress(&newEntry, (ULONG64)&GpHandlerAsm);
+        AtomicWriteIdtEntry(g_coresIdt[cpuIdx].WritableEntry, &newEntry);
+    }
+    return 0;
+}
 
 static NTSTATUS InitNtosExecWhitelist(ULONG64 orgGpHandler)
 {
@@ -50,8 +110,8 @@ static NTSTATUS InitNtosExecWhitelist(ULONG64 orgGpHandler)
         }
 
         ULONG64 start = (ULONG64)ntosBase + secHeader[i].VirtualAddress;
-        g_ntosExecSecRanges[i].Start = start;
-        g_ntosExecSecRanges[i].End = start + secSize;
+        g_ntosExecSecRanges[g_ntosExecSecNum].Start = start;
+        g_ntosExecSecRanges[g_ntosExecSecNum].End = start + secSize;
         g_ntosExecSecNum++;
     }
 
@@ -60,7 +120,7 @@ static NTSTATUS InitNtosExecWhitelist(ULONG64 orgGpHandler)
     return (g_ntosExecSecNum > 0) ? STATUS_SUCCESS : STATUS_NOT_FOUND;
 }
 
-// Manualy put together.
+// Manually put together.
 static ULONG64 GetIdtEntryAddress(const IDT_ENTRY_64* entry)
 {
     return  ((ULONG64)(entry->OffsetLow) |
@@ -117,7 +177,7 @@ static NTSTATUS MappingIdtForCores(void)
             return status;
         }
 
-        // Bind curren thread to index i CPU core, And backup original affinity.
+        // Bind current thread to index i CPU core, And backup original affinity.
         GROUP_AFFINITY affinity = { 0 };
         GROUP_AFFINITY prevAffinity = { 0 };
         affinity.Group = procNum.Group;
@@ -130,13 +190,13 @@ static NTSTATUS MappingIdtForCores(void)
 
         KeRevertToUserGroupAffinityThread(&prevAffinity);
 
-        // IDTR valied and length check.
+        // IDTR valid and length check.
         if (idtr.Base == 0 || idtr.Limit < (VECTOR_GP + 1) * sizeof(IDT_ENTRY_64) - 1) {
             CleanupIdtMappingForCores();
             return STATUS_UNSUCCESSFUL;
         }
 
-        // Valiable and interrupt gate check.
+        // Valid and interrupt gate check.
         PIDT_ENTRY_64 gpEntry = &((PIDT_ENTRY_64)idtr.Base)[VECTOR_GP];
         if (gpEntry->Present != 1 || gpEntry->Type != 0xE) {
             CleanupIdtMappingForCores();
@@ -148,7 +208,7 @@ static NTSTATUS MappingIdtForCores(void)
         if (g_orgGpHandler == 0) {
             g_orgGpHandler = orgAddr;
         }
-        else if (g_orgGpHandler != orgAddr) { // Already has been hooked by Rootkit/PC guard .
+        else if (g_orgGpHandler != orgAddr) { // Already has been hooked by Rootkit/other driver.
             CleanupIdtMappingForCores();
             return STATUS_CONFLICTING_ADDRESSES;
         }
@@ -211,6 +271,15 @@ static NTSTATUS InitCpuCr3Mask(void)
 
 VOID UninitCr3Guard(void)
 {
+    if (g_idtHooked) {
+        KeIpiGenericCall(IpiUninstallIdtHook, 0);
+        g_idtHooked = FALSE;
+
+        // Waiting for all in flight core exit hook.
+        while (InterlockedCompareExchange64(&g_gpInFlightCoresNum, 0, 0)) {
+            _mm_pause();
+        }
+    }
     CleanupIdtMappingForCores();
 
     DbgPrintEx(0, 0, "[cr3Guard]: Driver unloaded.\n");
@@ -233,8 +302,12 @@ NTSTATUS InitCr3Guard(void)
     status = InitNtosExecWhitelist(g_orgGpHandler);
     if (!NT_SUCCESS(status)) {
         DbgPrintEx(0, 0, "[cr3Guard]: Get ntoskrnl whitelist failed, Error: 0x%x.\n", status);
+        CleanupIdtMappingForCores();
         return status;
     }
 
+    KeIpiGenericCall(IpiInstallIdtHook, 0);
+    g_idtHooked = TRUE;
+    DbgPrintEx(0, 0, "%p\n", &GpHandlerAsm);
     return STATUS_SUCCESS;
 }
