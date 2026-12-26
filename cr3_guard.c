@@ -19,6 +19,9 @@ static BOOLEAN g_idtHooked = FALSE;
 static BOOLEAN g_processCbInstalled = FALSE;
 static PROC_CR3_STATE g_processCr3;
 
+static volatile LONG64 g_gpCountByNonNtos = 0;
+static volatile LONG64 g_gpCountByTrapHit = 0;
+
 extern void GpHandlerAsm(void); // gp_handler.asm function.
 
 static ULONG_PTR IpiBarrierCallback(ULONG_PTR ctx)
@@ -29,19 +32,22 @@ static ULONG_PTR IpiBarrierCallback(ULONG_PTR ctx)
 
 static VOID RestoreProcess(PEPROCESS eprocOrNull)
 {
-    if (eprocOrNull != NULL && eprocOrNull != g_processCr3.proc) {
+    if (eprocOrNull != NULL && eprocOrNull != g_processCr3.Process) {
         return;
     }
 
-    if (InterlockedCompareExchange(&g_processCr3.state, CR3_STATE_DRAINING, CR3_STATE_ACTIVE) == CR3_STATE_ACTIVE) {
+    if (InterlockedCompareExchange(&g_processCr3.State, CR3_STATE_DRAINING, CR3_STATE_ACTIVE) == CR3_STATE_ACTIVE) {
+        PEPROCESS eproc = g_processCr3.Process;
+        *(volatile ULONG64*)((PUCHAR)eproc + EPROCESS_DTB_OFFSET) = g_processCr3.RealCr3;
         KeIpiGenericCall(IpiBarrierCallback, 0);
-        g_processCr3.realCr3 = 0;
-        g_processCr3.fakeCr3 = 0;
-        ObDereferenceObject(g_processCr3.proc);
-        g_processCr3.proc = NULL;
-        InterlockedExchange(&g_processCr3.state, CR3_STATE_FREE);
+        KeFlushQueuedDpcs(); // DISPATCH_LEVEL
+        g_processCr3.RealCr3 = 0;
+        g_processCr3.FakeCr3 = 0;
+        g_processCr3.Process = NULL;
+        ObDereferenceObject(eproc);
+        InterlockedExchange(&g_processCr3.State, CR3_STATE_FREE);
 
-        DbgPrintEx(0, 0, "[cr3Guard]: Restore target process.\n");
+        DbgPrintEx(0, 0, "[cr3Guard]: Restore target process, Gp handle count by Trap: %lld, by NonNtoskrnl: %lld.\n", g_gpCountByTrapHit, g_gpCountByNonNtos);
     }
 }
 
@@ -83,13 +89,13 @@ static VOID ProcessNotifyCallback(PEPROCESS eproc, HANDLE procId, PPS_CREATE_NOT
             }
             ULONG64 fakeCr3 = ((realCr3 ^ mask) & g_validPfnMask) | g_reservedCr3Bit;
 
-            if (InterlockedCompareExchange(&g_processCr3.state, CR3_STATE_INIT, CR3_STATE_FREE) == CR3_STATE_FREE) {
-                g_processCr3.proc = eproc;
-                g_processCr3.realCr3 = realCr3;
-                g_processCr3.fakeCr3 = fakeCr3;
+            if (InterlockedCompareExchange(&g_processCr3.State, CR3_STATE_INIT, CR3_STATE_FREE) == CR3_STATE_FREE) {
+                g_processCr3.Process = eproc;
+                g_processCr3.RealCr3 = realCr3;
+                g_processCr3.FakeCr3 = fakeCr3;
                 ObReferenceObject(eproc); // Reference count +1, prevent unload driver and target process exit at the same time.
-                KeMemoryBarrier();
-                InterlockedExchange(&g_processCr3.state, CR3_STATE_ACTIVE);
+                InterlockedExchange(&g_processCr3.State, CR3_STATE_ACTIVE);
+                *(volatile ULONG64*)((PUCHAR)eproc + EPROCESS_DTB_OFFSET) = fakeCr3;
 
                 DbgPrintEx(0, 0, "[cr3Guard]: Target process PID: %llu, EPROCESS: 0x%p, RealCR3: 0x%llx, FakeCr3: 0x%llx.\n", (ULONG64)procId, eproc, realCr3, fakeCr3);
             }
@@ -103,9 +109,84 @@ static VOID ProcessNotifyCallback(PEPROCESS eproc, HANDLE procId, PPS_CREATE_NOT
     }
 }
 
+static UINT64 ReadRegFromFrame(const GP_TRAP_FRAME* frame, UCHAR regIdx)
+{
+    switch (regIdx) {
+    case 0:  return frame->Rax;
+    case 1:  return frame->Rcx;
+    case 2:  return frame->Rdx;
+    case 3:  return frame->Rbx;
+    case 4:  return frame->Rsp;
+    case 5:  return frame->Rbp;
+    case 6:  return frame->Rsi;
+    case 7:  return frame->Rdi;
+    case 8:  return frame->R8;
+    case 9:  return frame->R9;
+    case 10: return frame->R10;
+    case 11: return frame->R11;
+    case 12: return frame->R12;
+    case 13: return frame->R13;
+    case 14: return frame->R14;
+    case 15: return frame->R15;
+    default: return 0;
+    }
+}
+
+// Called from gp_handler.asm, return FALSE=goto oringinal
 BOOLEAN HookedGpHandler(PGP_TRAP_FRAME frame)
 {
-    UNREFERENCED_PARAMETER(frame);
+    ULONG64 rip = frame->Rip;
+    BOOLEAN isInNtos = FALSE;
+
+    // kernel address, overflow
+    if (rip < 0xFFFF800000000000ULL || (rip + MAX_INSN_BYTES) < rip) {
+        return FALSE;
+    }
+
+    // 1. Check [rip, rip+4] in nonpaged executable ntoskrnl.exe whitelist.
+    for (ULONG i = 0; i < g_ntosExecSecNum; i++) {
+        if (rip >= g_ntosExecSecRanges[i].Start && (rip + 4) <= g_ntosExecSecRanges[i].End) {
+            isInNtos = TRUE;
+            break;
+        }
+    }
+    if (!isInNtos) {
+        InterlockedIncrement64(&g_gpCountByNonNtos);
+        return FALSE;
+    }
+
+    // 2. Check RIP bytes, Make sure is mov cr3, r64.
+    const UCHAR* code = (const UCHAR*)rip;
+    UCHAR rex = 0;
+    UCHAR insnLen = 3;
+    if (code[0] >= 0x40 && code[0] <= 0x4F) {
+        if (code[0] & 0x4) { // REX. R=1 is CR8-CR15, not CR3.
+            return FALSE;
+        }
+        rex = code[0];
+        code++;
+        insnLen = 4;
+    }
+    if (code[0] != 0x0F || code[1] != 0x22 || (code[2] & 0xF8) != 0xD8) {
+        return FALSE;
+    }
+
+    // 3. Check CR3 from exception stack frame is it our scrambled CR3.
+    UCHAR regIdx = (code[2] & 0x07) | ((rex & 0x01) << 3);
+    ULONG64 attemptedCr3 = ReadRegFromFrame(frame, regIdx);
+
+    LONG state = g_processCr3.State;
+    ULONG64 realCr3 = g_processCr3.RealCr3;
+    ULONG64 maskBits = g_validPfnMask | g_allReservedMask;
+    if ((state == CR3_STATE_ACTIVE || state == CR3_STATE_DRAINING) &&
+        realCr3 != 0 && (attemptedCr3 & maskBits) == g_processCr3.FakeCr3)
+    {
+        __writecr3(realCr3 | (attemptedCr3 & ~maskBits)); // Save PCIDE NOFLUSH and PCID bits.
+        frame->Rip += insnLen;
+        InterlockedIncrement64(&g_gpCountByTrapHit);
+        return TRUE;
+    }
+
     return FALSE;
 }
 

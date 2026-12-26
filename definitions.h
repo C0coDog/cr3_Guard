@@ -11,10 +11,11 @@
 #define EPROCESS_DTB_OFFSET 0x28
 
 #define CR3_STATE_FREE 0
-#define CR3_STATE_ACTIVE 1
-#define CR3_STATE_DRAINING 2
-#define CR3_STATE_INIT 3
+#define CR3_STATE_INIT 1
+#define CR3_STATE_ACTIVE 2
+#define CR3_STATE_DRAINING 3
 
+#define MAX_INSN_BYTES 15
 
 #pragma pack(push, 1)
 
@@ -79,10 +80,10 @@ typedef struct _GP_TRAP_FRAME {
 } GP_TRAP_FRAME, * PGP_TRAP_FRAME;
 
 typedef struct _PROC_CR3_STATE {
-    PEPROCESS proc;
-    ULONG64 realCr3;
-    ULONG64 fakeCr3;
-    volatile LONG state; // 0=Free, 1=Active, 2=Draining
+    PEPROCESS volatile Process;
+    volatile ULONG64 RealCr3;
+    volatile ULONG64 FakeCr3;
+    volatile LONG State; // 0=Free, 1=Init, 2=Active, 3=Draining
 } PROC_CR3_STATE, *PPROC_CR3_STATE;
 
 NTSYSAPI PVOID NTAPI RtlPcToFileHeader(

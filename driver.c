@@ -9,7 +9,6 @@ VOID DriverUnload(PDRIVER_OBJECT drvObj)
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT drvObj, PUNICODE_STRING regPath)
 {
-	UNREFERENCED_PARAMETER(drvObj);
 	UNREFERENCED_PARAMETER(regPath);
     
 	drvObj->DriverUnload = DriverUnload;
