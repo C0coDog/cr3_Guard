@@ -17,8 +17,33 @@ static EXEC_RANGE g_ntosExecSecRanges[MAX_NTOS_EXEC_SEC_NUM];
 static BOOLEAN g_idtHooked = FALSE;
 
 static BOOLEAN g_processCbInstalled = FALSE;
+static PROC_CR3_STATE g_processCr3;
 
 extern void GpHandlerAsm(void); // gp_handler.asm function.
+
+static ULONG_PTR IpiBarrierCallback(ULONG_PTR ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    return 0;
+}
+
+static VOID RestoreProcess(PEPROCESS eprocOrNull)
+{
+    if (eprocOrNull != NULL && eprocOrNull != g_processCr3.proc) {
+        return;
+    }
+
+    if (InterlockedCompareExchange(&g_processCr3.state, CR3_STATE_DRAINING, CR3_STATE_ACTIVE) == CR3_STATE_ACTIVE) {
+        KeIpiGenericCall(IpiBarrierCallback, 0);
+        g_processCr3.realCr3 = 0;
+        g_processCr3.fakeCr3 = 0;
+        ObDereferenceObject(g_processCr3.proc);
+        g_processCr3.proc = NULL;
+        InterlockedExchange(&g_processCr3.state, CR3_STATE_FREE);
+
+        DbgPrintEx(0, 0, "[cr3Guard]: Restore target process.\n");
+    }
+}
 
 static BOOLEAN IsProcessNameMatchByFullPath(PCUNICODE_STRING fullPath, const PCWSTR procNameStr)
 {
@@ -41,20 +66,41 @@ static BOOLEAN IsProcessNameMatchByFullPath(PCUNICODE_STRING fullPath, const PCW
     return RtlEqualUnicodeString(&tail, &procName, TRUE); // Case insensitive!
 }
 
-static void ProcessNotifyCallback(PEPROCESS eproc, HANDLE procId, PPS_CREATE_NOTIFY_INFO createInfo)
+static VOID ProcessNotifyCallback(PEPROCESS eproc, HANDLE procId, PPS_CREATE_NOTIFY_INFO createInfo)
 {
-    UNREFERENCED_PARAMETER(procId);
+    if (createInfo != NULL) {
+        // PsGetProcessImageFileName will truncate at 14 characters
+        if (!IsProcessNameMatchByFullPath(createInfo->ImageFileName, TARGET_PROCESS_NAME)) {
+            return;
+        }
 
-    if (createInfo == NULL) {
-        return;
+        ULONG64 realCr3 = *(volatile ULONG64*)((PUCHAR)eproc + EPROCESS_DTB_OFFSET);
+        // valid, 4KB alignment, high reserved bit
+        if (realCr3 != 0 && (realCr3 & 0xFFFULL) == 0 && (realCr3 & g_allReservedMask) == 0) {
+            ULONG64 mask = (__rdtsc() & g_validPfnMask);
+            if (mask == 0) { // What if?
+                mask = 0x12345000ULL & g_validPfnMask;
+            }
+            ULONG64 fakeCr3 = ((realCr3 ^ mask) & g_validPfnMask) | g_reservedCr3Bit;
+
+            if (InterlockedCompareExchange(&g_processCr3.state, CR3_STATE_INIT, CR3_STATE_FREE) == CR3_STATE_FREE) {
+                g_processCr3.proc = eproc;
+                g_processCr3.realCr3 = realCr3;
+                g_processCr3.fakeCr3 = fakeCr3;
+                ObReferenceObject(eproc); // Reference count +1, prevent unload driver and target process exit at the same time.
+                KeMemoryBarrier();
+                InterlockedExchange(&g_processCr3.state, CR3_STATE_ACTIVE);
+
+                DbgPrintEx(0, 0, "[cr3Guard]: Target process PID: %llu, EPROCESS: 0x%p, RealCR3: 0x%llx, FakeCr3: 0x%llx.\n", (ULONG64)procId, eproc, realCr3, fakeCr3);
+            }
+            else {
+                return;
+            }
+        }
     }
-
-    // PsGetProcessImageFileName will truncate at 14 characters
-    if (!IsProcessNameMatchByFullPath(createInfo->ImageFileName, TARGET_PROCESS_NAME)) {
-        return;
+    else {
+        RestoreProcess(eproc);
     }
-
-    DbgPrintEx(0, 0, "[cr3Guard]: Target process EPROCESS: 0x%p, CR3: 0x%llx.\n", eproc, *(ULONG64*)((PUCHAR)eproc + 0x28));
 }
 
 BOOLEAN HookedGpHandler(PGP_TRAP_FRAME frame)
@@ -65,7 +111,7 @@ BOOLEAN HookedGpHandler(PGP_TRAP_FRAME frame)
 
 // Use lock cmpxchg16b replace 16byte IDT descriptor at once.
 // Regular memcpy maybe would write twice 8byte.
-static void AtomicWriteIdtEntry(IDT_ENTRY_64* target, IDT_ENTRY_64* newEntry)
+static VOID AtomicWriteIdtEntry(IDT_ENTRY_64* target, IDT_ENTRY_64* newEntry)
 {
     __int64 comparand[2];
     const __int64* newWords = (const __int64*)newEntry;
@@ -310,10 +356,12 @@ static NTSTATUS InitCpuCr3Mask(void)
 
 VOID UninitCr3Guard(void)
 {
-    if (g_processCbInstalled == TRUE) {
+    if (g_processCbInstalled) {
         PsSetCreateProcessNotifyRoutineEx(ProcessNotifyCallback, TRUE);
         g_processCbInstalled = FALSE;
     }
+
+    RestoreProcess(NULL);
 
     if (g_idtHooked) {
         KeIpiGenericCall(IpiUninstallIdtHook, 0);
@@ -323,6 +371,8 @@ VOID UninitCr3Guard(void)
         while (InterlockedCompareExchange64(&g_gpInFlightCoresNum, 0, 0)) {
             _mm_pause();
         }
+        // For sure all cores exit.
+        KeIpiGenericCall(IpiBarrierCallback, 0);
     }
     CleanupIdtMappingForCores();
 
